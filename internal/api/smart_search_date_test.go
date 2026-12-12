@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/angelospk/find_doctors_server/internal/aggregator"
 	"github.com/angelospk/find_doctors_server/internal/ministry"
@@ -100,5 +101,44 @@ func TestHandleSmartSearch_InvalidDate(t *testing.T) {
 
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", rr.Code)
+	}
+}
+
+// countingSlotClient counts upstream first-slot probes.
+type countingSlotClient struct {
+	stubSlotClient
+	probes int
+}
+
+func (c *countingSlotClient) FirstAvailableSlot(ctx context.Context, p ministry.SearchPayload) (string, error) {
+	c.mu.Lock()
+	c.probes++
+	c.mu.Unlock()
+	return c.stubSlotClient.FirstAvailableSlot(ctx, p)
+}
+
+// The same default search twice probes upstream once: the unit-date cache key must not
+// change between two requests a moment apart (an untruncated EndDate missed every time).
+func TestHandleSmartSearch_RepeatHitsUnitDateCache(t *testing.T) {
+	stub := &countingSlotClient{}
+	server := NewServer(aggregator.New(stub))
+	probes := func() int {
+		stub.mu.Lock()
+		defer stub.mu.Unlock()
+		return stub.probes
+	}
+	var after []int
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest("GET", "/api/search?specialtyId=24&prefectureId=5", nil)
+		rr := httptest.NewRecorder()
+		server.HandleSmartSearch(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rr.Code)
+		}
+		after = append(after, probes())
+		time.Sleep(3 * time.Millisecond) // a later request, as in real use
+	}
+	if after[0] == 0 || after[1] != after[0] {
+		t.Fatalf("probes after 1st and 2nd search = %v; the 2nd must come from the cache", after)
 	}
 }

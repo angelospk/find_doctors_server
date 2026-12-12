@@ -176,9 +176,12 @@ func (s *Server) HandleSmartSearch(w http.ResponseWriter, r *http.Request) {
 	maxDist, _ := strconv.ParseFloat(r.URL.Query().Get("maxDistanceInKm"), 64)
 	prefPtr := parseIntPtr(r.URL.Query().Get("prefectureId"))
 
+	window := time.Now().UTC().Truncate(15 * time.Minute)
 	payload := ministry.SearchPayload{
-		StartDate:    time.Now().UTC().Truncate(15 * time.Minute).Format("2006-01-02T15:04:05.000Z"), // a repeatable window: the unit-date cache keys it exactly
-		EndDate:      time.Now().AddDate(0, 6, 0).UTC().Format("2006-01-02T15:04:05.000Z"),
+		// A repeatable window: the unit-date cache keys on both ends, so neither may carry
+		// the current second (an untruncated EndDate made every request a cache miss).
+		StartDate:    window.Format("2006-01-02T15:04:05.000Z"),
+		EndDate:      window.AddDate(0, 6, 0).Format("2006-01-02T15:04:05.000Z"),
 		SpecialityID: specialtyID,
 		PrefectureID: prefPtr,
 	}
