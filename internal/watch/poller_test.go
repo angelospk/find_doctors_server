@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/angelospk/find_doctors_server/internal/ministry"
 )
@@ -117,6 +118,88 @@ func TestPoller_LaterDateDoesNotNotify(t *testing.T) {
 	}
 	if *got.LastNotifiedDate != "2026-09-01" {
 		t.Errorf("LastNotifiedDate must not change, got %v", *got.LastNotifiedDate)
+	}
+}
+
+func TestPoller_NotifiesWhenToldDatePassedAndDateBeatsCurrent(t *testing.T) {
+	base := Now
+	defer func() { Now = base }()
+	Now = func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) }
+
+	ch := &mockChecker{fn: func(int) (string, error) { return "2026-09-15", nil }}
+	notif := &recordNotifier{}
+	p, s := newPollerWith(t, ch, notif)
+	w := seededWatch(t, s, "2026-09-01") // the told date has already passed
+	_, _ = s.Apply(context.Background(), w.ID, func(w *Watch) bool {
+		latest := "2026-10-01" // slots moved later after that notification
+		w.CurrentDate = &latest
+		return true
+	})
+
+	_ = p.RunOnce(context.Background())
+
+	if len(notif.calls) != 1 || notif.calls[0] != "2026-09-15" {
+		t.Fatalf("expected notify for 2026-09-15, got %v", notif.calls)
+	}
+	got, _ := s.Get(context.Background(), w.ID)
+	if got.LastNotifiedDate == nil || *got.LastNotifiedDate != "2026-09-15" {
+		t.Errorf("expected LastNotifiedDate advanced to 2026-09-15, got %v", got.LastNotifiedDate)
+	}
+}
+
+func TestPoller_RetriesPassedToldDateNotificationAfterFailure(t *testing.T) {
+	base := Now
+	defer func() { Now = base }()
+	Now = func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) }
+
+	ch := &mockChecker{fn: func(int) (string, error) { return "2026-09-15", nil }}
+	notif := &recordNotifier{failNext: true}
+	p, s := newPollerWith(t, ch, notif)
+	w := seededWatch(t, s, "2026-09-01")
+	_, _ = s.Apply(context.Background(), w.ID, func(w *Watch) bool {
+		latest := "2026-10-01"
+		w.CurrentDate = &latest
+		return true
+	})
+
+	_ = p.RunOnce(context.Background()) // notify fails; retry guard must stay useful
+	_ = p.RunOnce(context.Background()) // retries and succeeds
+
+	if len(notif.calls) != 2 {
+		t.Fatalf("expected two notify attempts, got %v", notif.calls)
+	}
+	got, _ := s.Get(context.Background(), w.ID)
+	if got.LastNotifiedDate == nil || *got.LastNotifiedDate != "2026-09-15" {
+		t.Errorf("expected LastNotifiedDate advanced after retry, got %v", got.LastNotifiedDate)
+	}
+}
+
+func TestPoller_LaterThanCurrentDoesNotNotifyWhenToldDatePassed(t *testing.T) {
+	base := Now
+	defer func() { Now = base }()
+	Now = func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) }
+
+	ch := &mockChecker{fn: func(int) (string, error) { return "2026-11-01", nil }}
+	notif := &recordNotifier{}
+	p, s := newPollerWith(t, ch, notif)
+	w := seededWatch(t, s, "2026-09-01")
+	_, _ = s.Apply(context.Background(), w.ID, func(w *Watch) bool {
+		latest := "2026-10-01"
+		w.CurrentDate = &latest
+		return true
+	})
+
+	_ = p.RunOnce(context.Background())
+
+	if len(notif.calls) != 0 {
+		t.Errorf("later date must not notify, got %v", notif.calls)
+	}
+	got, _ := s.Get(context.Background(), w.ID)
+	if *got.LastNotifiedDate != "2026-09-01" {
+		t.Errorf("LastNotifiedDate must not change, got %v", *got.LastNotifiedDate)
+	}
+	if got.CurrentDate == nil || *got.CurrentDate != "2026-11-01" {
+		t.Errorf("expected CurrentDate 2026-11-01, got %v", got.CurrentDate)
 	}
 }
 

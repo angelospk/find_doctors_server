@@ -27,6 +27,9 @@ const (
 	defaultPerCall      = 5 * time.Second
 )
 
+// Now is the clock used for the notified-date cutoff; tests override it.
+var Now = time.Now
+
 // SlotChecker is the narrow upstream dependency the poller needs. The ministry
 // client satisfies it directly, so polls go through the rate-limited client.
 type SlotChecker interface {
@@ -132,7 +135,12 @@ func (p *Poller) checkOne(ctx context.Context, w Watch) {
 		return
 	}
 
-	improvement := date < *cur.LastNotifiedDate
+	// A told date that has passed says nothing any more: compare with the last seen one.
+	known := cur.LastNotifiedDate
+	if *known < Now().Format("2006-01-02") && cur.CurrentDate != nil {
+		known = cur.CurrentDate
+	}
+	improvement := date < *cur.LastNotifiedDate || date < *known
 	notified := true
 	if improvement {
 		notified = p.notify(ctx, cur, date)
@@ -143,6 +151,8 @@ func (p *Poller) checkOne(ctx context.Context, w Watch) {
 		w.LastCheckedAt = time.Now()
 		if improvement && notified {
 			w.LastNotifiedDate = &date
+		} else if improvement {
+			w.LastNotifiedDate = known // keep the retry
 		}
 		return true
 	})

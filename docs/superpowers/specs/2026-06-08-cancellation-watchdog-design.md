@@ -103,13 +103,14 @@ exists (missing/empty = start fresh). Snapshot path from `WATCH_STATE_PATH`
     failed) sets `CurrentDate = LastNotifiedDate = d` and sends **no** notification.
   - *Each later poll* with observed non-empty `d`:
     - `CurrentDate = d` (always the latest observed first-date — may be later or earlier).
-    - If `d < LastNotifiedDate`: an earlier slot the user hasn't been told about →
-      attempt notifiers. **Only when at least one configured notifier succeeds** set
-      `LastNotifiedDate = d`.
-  - `LastNotifiedDate` is the single dedup + retry guard: if every notifier fails it
-    lags `CurrentDate`, so the next tick re-attempts (the condition `d < LastNotifiedDate`
-    still holds). Per-channel delivery state is **not** tracked in MVP — "at least one
-    channel delivered" advances the guard; per-channel retry is a future extension.
+    - A `LastNotifiedDate` in the past no longer blocks a new date: compare `d` with
+      `LastNotifiedDate` and, when that date has passed, also with `CurrentDate`.
+    - If `d` is earlier than the relevant guard: attempt notifiers. **Only when at
+      least one configured notifier succeeds** set `LastNotifiedDate = d`.
+  - `LastNotifiedDate` is the dedup + retry guard: if every notifier fails, keep the
+    guard at the old `CurrentDate` so the next tick re-attempts. Per-channel delivery
+    state is **not** tracked in MVP — "at least one channel delivered" advances the
+    guard; per-channel retry is a future extension.
 - Expiry: when `now > ExpiresAt`, set `status=expired` and stop polling it.
 - Per-watch upstream error: log + metric, leave `CurrentDate`/`LastNotifiedDate`
   untouched, retry next tick. First poll returning empty → leave nil, retry.
