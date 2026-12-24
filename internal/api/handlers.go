@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
@@ -157,6 +159,19 @@ func parseCoordPtr(s string, limit float64) *float64 {
 	return v
 }
 
+// calendarDayUTC keeps the calendar date as written in t, without shifting it
+// through t's zone into UTC (e.g. 2026-07-10T00:00:00+02:00 stays 2026-07-10).
+func calendarDayUTC(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+// redactAMKA returns a short non-reversible identifier for logs so raw ΑΜΚΑ
+// values never appear in log output.
+func redactAMKA(amka string) string {
+	sum := sha256.Sum256([]byte(amka))
+	return fmt.Sprintf("amka:%x", sum[:4])
+}
+
 // HandleSmartSearch handles the unified prioritized search.
 // GET /api/search?specialtyId=6&lat=37.9&lon=23.7&maxDistanceInKm=200
 func (s *Server) HandleSmartSearch(w http.ResponseWriter, r *http.Request) {
@@ -195,7 +210,7 @@ func (s *Server) HandleSmartSearch(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid_param", "fromDate must be YYYY-MM-DD or RFC3339")
 			return
 		}
-		payload.StartDate = from.UTC().Format("2006-01-02T15:04:05.000Z")
+		payload.StartDate = calendarDayUTC(from).Format("2006-01-02T15:04:05.000Z")
 	}
 	if toStr := r.URL.Query().Get("toDate"); toStr != "" {
 		to, derr := aggregator.ParseFlexibleDate(toStr)
@@ -203,7 +218,7 @@ func (s *Server) HandleSmartSearch(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid_param", "toDate must be YYYY-MM-DD or RFC3339")
 			return
 		}
-		payload.EndDate = to.AddDate(0, 0, 1).UTC().Format("2006-01-02T15:04:05.000Z")
+		payload.EndDate = calendarDayUTC(to).AddDate(0, 0, 1).Format("2006-01-02T15:04:05.000Z")
 	}
 
 	// maxProbes caps how many units this search asks the Ministry about; 0 asks for
@@ -440,7 +455,7 @@ func (s *Server) HandleDoctorSlots(w http.ResponseWriter, r *http.Request) {
 
 	slots, err := s.agg.GetDoctorSlots(r.Context(), amka, foreasID, prefPtr, specialtyID, date)
 	if err != nil {
-		s.logger.Warn("doctor slots failed", "amka", amka, "error", err)
+		s.logger.Warn("doctor slots failed", "amka", redactAMKA(amka), "error", err)
 		writeJSONError(w, http.StatusBadGateway, "upstream_failure", "failed to fetch doctor slots")
 		return
 	}
@@ -581,7 +596,6 @@ func (s *Server) HandleDoctorSearch(w http.ResponseWriter, r *http.Request) {
 			foreasID = id
 		}
 	}
-	now := time.Now().UTC()
 	firstName, ok := aggregator.SanitizeName(r.URL.Query().Get("firstName"))
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "invalid_param", "firstName exceeds 100 characters")
@@ -592,9 +606,11 @@ func (s *Server) HandleDoctorSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_param", "lastName exceeds 100 characters")
 		return
 	}
+	window := time.Now().UTC().Truncate(15 * time.Minute)
 	payload := ministry.SearchDoctorsPayload{
-		StartDate:    now.Format("2006-01-02T15:04:05.000Z"),
-		EndDate:      now.AddDate(0, 6, 0).Format("2006-01-02T15:04:05.000Z"),
+		// Same repeatable 15-minute window as HandleSmartSearch so directory cache hits.
+		StartDate:    window.Format("2006-01-02T15:04:05.000Z"),
+		EndDate:      window.AddDate(0, 6, 0).Format("2006-01-02T15:04:05.000Z"),
 		SpecialityID: specID,
 		ForeasID:     foreasID,
 		PrefectureID: parseIntPtr(r.URL.Query().Get("prefectureId")),
@@ -863,6 +879,147 @@ func (s *Server) HandleMachineSearch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"disclaimer": "These results require paid examinations (payType=1).",
 		"units":      units,
+	})
+}
+
+// HandleHospitalSlotsWeek returns up to 7 days of appointment slots for a unit
+// using a single GetSlotsInit call and a shared 3-minute cache.
+// GET /api/hospitals/{hunitId}/slots-week?specialtyId=X&startDate=YYYY-MM-DD&days=7
+func (s *Server) HandleHospitalSlotsWeek(w http.ResponseWriter, r *http.Request) {
+	hunitID, err := strconv.Atoi(r.PathValue("hunitId"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_param", "hunitId must be an integer")
+		return
+	}
+	specialtyID, ok := requireInt(w, r, "specialtyId")
+	if !ok {
+		return
+	}
+	startDate := r.URL.Query().Get("startDate")
+	if startDate == "" {
+		startDate = r.URL.Query().Get("date")
+	}
+	if startDate == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing_param", "missing startDate in query")
+		return
+	}
+	if _, derr := aggregator.ParseFlexibleDate(startDate); derr != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_param", "startDate must be YYYY-MM-DD or RFC3339")
+		return
+	}
+	days := 7
+	if dStr := r.URL.Query().Get("days"); dStr != "" {
+		n, derr := strconv.Atoi(dStr)
+		if derr != nil || n < 1 || n > 7 {
+			writeJSONError(w, http.StatusBadRequest, "invalid_param", "days must be an integer between 1 and 7")
+			return
+		}
+		days = n
+	}
+	foreasID := 1
+	if fStr := r.URL.Query().Get("foreasId"); fStr != "" {
+		if id, ferr := strconv.Atoi(fStr); ferr == nil {
+			foreasID = id
+		}
+	}
+	prefPtr := parseIntPtr(r.URL.Query().Get("prefectureId"))
+	cDoorPtr := parseIntPtr(r.URL.Query().Get("cDoorId"))
+	timeOfDay := r.URL.Query().Get("timeOfDay")
+	switch timeOfDay {
+	case "", "morning", "noon", "afternoon":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid_param", "timeOfDay must be one of: morning, noon, afternoon")
+		return
+	}
+
+	res, err := s.agg.GetWeeklySlots(r.Context(), hunitID, foreasID, prefPtr, specialtyID, startDate, days, aggregator.GranularSlotsOptions{
+		CDoorID:   cDoorPtr,
+		TimeOfDay: timeOfDay,
+	})
+	if err != nil {
+		s.logger.Warn("weekly slots failed", "hunit", hunitID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "upstream_failure", "failed to fetch weekly slots")
+		return
+	}
+	if res.Slots == nil {
+		res.Slots = []aggregator.GranularSlot{}
+	}
+	if res.FailedDates == nil {
+		res.FailedDates = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": res.Slots,
+		"meta": map[string]any{
+			"startDate":    res.StartDate,
+			"days":         res.Days,
+			"failedGroups": res.FailedGroups,
+			"failedDates":  res.FailedDates,
+		},
+	})
+}
+
+// HandleDoctorSlotsWeek returns up to 7 days of appointment slots for a private
+// ΕΟΠΥΥ doctor (foreasID 19) using a single GetSlotsInit call and shared cache.
+// GET /api/doctors/{amka}/slots-week?specialtyId=X&startDate=YYYY-MM-DD&days=7
+func (s *Server) HandleDoctorSlotsWeek(w http.ResponseWriter, r *http.Request) {
+	amka := r.PathValue("amka")
+	if amka == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing_param", "missing amka in path")
+		return
+	}
+	specialtyID, ok := requireInt(w, r, "specialtyId")
+	if !ok {
+		return
+	}
+	startDate := r.URL.Query().Get("startDate")
+	if startDate == "" {
+		startDate = r.URL.Query().Get("date")
+	}
+	if startDate == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing_param", "missing startDate in query")
+		return
+	}
+	if _, derr := aggregator.ParseFlexibleDate(startDate); derr != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_param", "startDate must be YYYY-MM-DD or RFC3339")
+		return
+	}
+	days := 7
+	if dStr := r.URL.Query().Get("days"); dStr != "" {
+		n, derr := strconv.Atoi(dStr)
+		if derr != nil || n < 1 || n > 7 {
+			writeJSONError(w, http.StatusBadRequest, "invalid_param", "days must be an integer between 1 and 7")
+			return
+		}
+		days = n
+	}
+	foreasID := 19
+	if fStr := r.URL.Query().Get("foreasId"); fStr != "" {
+		if id, ferr := strconv.Atoi(fStr); ferr == nil {
+			foreasID = id
+		}
+	}
+	prefPtr := parseIntPtr(r.URL.Query().Get("prefectureId"))
+
+	res, err := s.agg.GetDoctorWeeklySlots(r.Context(), amka, foreasID, prefPtr, specialtyID, startDate, days)
+	if err != nil {
+		s.logger.Warn("doctor weekly slots failed", "amka", redactAMKA(amka), "error", err)
+		writeJSONError(w, http.StatusBadGateway, "upstream_failure", "failed to fetch weekly doctor slots")
+		return
+	}
+	if res.Slots == nil {
+		res.Slots = []aggregator.GranularSlot{}
+	}
+	if res.FailedDates == nil {
+		res.FailedDates = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": res.Slots,
+		"meta": map[string]any{
+			"startDate":    res.StartDate,
+			"days":         res.Days,
+			"failedGroups": res.FailedGroups,
+			"failedDates":  res.FailedDates,
+		},
 	})
 }
 

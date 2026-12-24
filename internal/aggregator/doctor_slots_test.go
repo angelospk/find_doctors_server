@@ -80,6 +80,23 @@ func TestGetDoctorSlots_PayloadsAndFiltering(t *testing.T) {
 	}
 }
 
+func TestGetDoctorSlots_PreservesCalendarDateForOffsetRFC3339(t *testing.T) {
+	var initPayload ministry.SlotsInitPayload
+	mock := &MockMinistryClient{
+		GetSlotsInitFunc: func(_ context.Context, p ministry.SlotsInitPayload) ([]ministry.SlotGroup, error) {
+			initPayload = p
+			return nil, nil
+		},
+	}
+	agg := New(mock)
+	if _, err := agg.GetDoctorSlots(context.Background(), "22222222222", 19, nil, 3, "2026-06-26T00:00:00+02:00"); err != nil {
+		t.Fatalf("GetDoctorSlots: %v", err)
+	}
+	if initPayload.StartDate != "2026-06-26T00:00:00.000Z" || initPayload.EndDate != "2026-06-26T23:59:59.000Z" {
+		t.Fatalf("init range = %s .. %s, want 2026-06-26 day", initPayload.StartDate, initPayload.EndDate)
+	}
+}
+
 // The getactualslots endpoint 500s on wrong key casing — lock the JSON contract.
 func TestGetActualSlotsPayload_JSONCasing(t *testing.T) {
 	amka := "22222222222"

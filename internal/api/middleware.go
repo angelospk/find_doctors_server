@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/angelospk/find_doctors_server/internal/ministry"
 )
 
 // ctxKey is the unexported type used for context keys.
@@ -222,6 +224,18 @@ type statusWriter struct {
 func (w *statusWriter) WriteHeader(status int) {
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
+}
+
+// PriorityMiddleware lowers upstream scheduling priority when the caller marks
+// the request with `X-Priority: background` (e.g. batch directory scans).
+// Callers may only downgrade priority, never elevate beyond interactive.
+func PriorityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Priority")), "background") {
+			r = r.WithContext(ministry.WithPriority(r.Context(), ministry.PriorityBackground))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Chain composes middleware. The first item in mws is the outermost.

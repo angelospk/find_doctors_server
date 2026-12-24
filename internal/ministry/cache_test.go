@@ -2,6 +2,7 @@ package ministry
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -20,6 +21,25 @@ func TestTTLCache_GetSetExpiry(t *testing.T) {
 	time.Sleep(70 * time.Millisecond)
 	if _, ok := c.Get("k"); ok {
 		t.Fatalf("expected expiry, but cache still hits")
+	}
+}
+
+func TestTTLCache_BoundedWhenAllEntriesLive(t *testing.T) {
+	c := NewTTLCache()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return now }
+	// Stagger TTLs so the oldest entry also has the earliest expiry.
+	for i := 0; i < defaultCacheMaxEntries+10; i++ {
+		c.Set(fmt.Sprintf("k%d", i), i, time.Hour+time.Duration(i)*time.Millisecond)
+	}
+	if len(c.data) != defaultCacheMaxEntries {
+		t.Fatalf("cache size = %d, want %d", len(c.data), defaultCacheMaxEntries)
+	}
+	if _, ok := c.Get("k0"); ok {
+		t.Fatalf("expected oldest entry k0 to be evicted")
+	}
+	if _, ok := c.Get(fmt.Sprintf("k%d", defaultCacheMaxEntries+9)); !ok {
+		t.Fatalf("expected newest entry to remain cached")
 	}
 }
 

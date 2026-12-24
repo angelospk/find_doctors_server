@@ -39,7 +39,15 @@ func (c *doctorDateCache) get(key string, now time.Time) (*string, bool) {
 	if !ok || now.After(e.expires) {
 		return nil, false
 	}
-	return e.date, true
+	return cloneDatePtr(e.date), true
+}
+
+func cloneDatePtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func (c *doctorDateCache) put(key string, date *string, now time.Time) {
@@ -53,7 +61,7 @@ func (c *doctorDateCache) put(key string, date *string, now time.Time) {
 			delete(c.m, k)
 		}
 	}
-	c.m[key] = doctorDateEntry{date: date, expires: now.Add(doctorDateTTL)}
+	c.m[key] = doctorDateEntry{date: cloneDatePtr(date), expires: now.Add(doctorDateTTL)}
 }
 
 // DoctorFirstDates asks /rv/firstavailableslot, scoped by i_amka, for each doctor's
