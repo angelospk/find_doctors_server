@@ -147,8 +147,10 @@ func main() {
 
 	mux.HandleFunc("GET /api/hospitals/{hunitId}/capacity", server.HandleHospitalCapacity)
 	mux.HandleFunc("GET /api/hospitals/{hunitId}/slots", server.HandleGranularSlots)
+	mux.HandleFunc("GET /api/hospitals/{hunitId}/slots-week", server.HandleHospitalSlotsWeek)
 	mux.HandleFunc("GET /api/hospitals/{hunitId}/doors", server.HandleClinicDoors)
 	mux.HandleFunc("GET /api/doctors/{amka}/slots", server.HandleDoctorSlots)
+	mux.HandleFunc("GET /api/doctors/{amka}/slots-week", server.HandleDoctorSlotsWeek)
 
 	mux.HandleFunc("GET /api/heatmap", server.HandleNationwideHeatmap)
 
@@ -163,7 +165,7 @@ func main() {
 	corsCfg := api.CORSConfig{
 		AllowedOrigins: corsOrigins(),
 		AllowedMethods: []string{"GET", "POST", "DELETE", "OPTIONS"},
-		AllowedHeaders: []string{"Content-Type", "Authorization", "X-Request-Id"},
+		AllowedHeaders: []string{"Content-Type", "Authorization", "X-Request-Id", "X-Priority"},
 		MaxAge:         600,
 	}
 
@@ -183,6 +185,7 @@ func main() {
 		api.LoggingMiddleware(logger),
 		api.CORSMiddleware(corsCfg),
 		rl.Middleware(),
+		api.PriorityMiddleware,
 		api.TimeoutMiddleware(30*time.Second),
 	)
 

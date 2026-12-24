@@ -24,9 +24,10 @@ type Client struct {
 
 	cache *TTLCache
 	sf    *singleflight
+	ctxSF *ctxSingleflight
 
-	// sem caps total concurrent upstream calls. nil = unlimited.
-	sem chan struct{}
+	// sem caps total concurrent upstream calls with 2-tier priority. nil = unlimited.
+	sem *prioritySemaphore
 
 	// session holds the current JSESSIONID value obtained from a TaxisNet login.
 	// As of finddoctors v2.0.3 every upstream call is gated behind this session
@@ -176,6 +177,7 @@ func NewClient(baseURL string) *Client {
 		BaseURL:    baseURL,
 		cache:      NewTTLCache(),
 		sf:         newSingleflight(),
+		ctxSF:      newCtxSingleflight(),
 		MaxRetries: 2,
 		RetryWait:  200 * time.Millisecond,
 	}
@@ -186,31 +188,16 @@ func NewClient(baseURL string) *Client {
 // SetMaxConcurrency caps how many upstream requests may be in flight at once.
 // A non-positive value disables the limiter. Pass via env at startup.
 func (c *Client) SetMaxConcurrency(n int) {
-	if n <= 0 {
-		c.sem = nil
-		return
-	}
-	c.sem = make(chan struct{}, n)
+	c.sem = newPrioritySemaphore(n)
 }
 
-// acquire blocks until a slot is free or the context is cancelled.
-func (c *Client) acquire(ctx context.Context) error {
-	if c.sem == nil {
-		return nil
-	}
-	select {
-	case c.sem <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+// acquire blocks until a slot is free for the priority level or ctx is cancelled.
+func (c *Client) acquire(ctx context.Context, p Priority) error {
+	return c.sem.acquire(ctx, p)
 }
 
-func (c *Client) release() {
-	if c.sem == nil {
-		return
-	}
-	<-c.sem
+func (c *Client) release(p Priority) {
+	c.sem.release(p)
 }
 
 // Cache exposes the underlying TTL cache (admin flush, tests).
@@ -361,12 +348,13 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, out a
 		}
 		c.setStdHeaders(req)
 
-		if err := c.acquire(ctx); err != nil {
+		prio := PriorityFromContext(ctx)
+		if err := c.acquire(ctx, prio); err != nil {
 			return err
 		}
 		gen := cg.gen
 		res, err := c.HTTPClient.Do(req)
-		c.release()
+		c.release(prio)
 		apiLatency.WithLabelValues(endpoint).Observe(time.Since(start).Seconds())
 		if err != nil {
 			c.noteStall(ctx, err, gen)
@@ -448,31 +436,206 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, out a
 	return lastErr
 }
 
-// SearchHUnits queries the /rv/searchhunits endpoint to find hospitals or PFYs.
-func (c *Client) SearchHUnits(ctx context.Context, payload SearchPayload) ([]HUnit, error) {
-	url := fmt.Sprintf("%s/p-appointment/api/v1/rv/searchhunits", c.BaseURL)
+// catalogCacheTTL caches search directory responses (SearchHUnits / SearchDoctors).
+const catalogCacheTTL = 15 * time.Minute
 
-	var units []HUnit
-	if err := c.doJSON(ctx, http.MethodPost, url, payload, &units); err != nil {
+func datePart(ts string) string {
+	if len(ts) >= 10 && ts[4] == '-' && ts[7] == '-' {
+		return ts[:10]
+	}
+	return ts
+}
+
+func intPtrKey(p *int) string {
+	if p == nil {
+		return "-"
+	}
+	return strconv.Itoa(*p)
+}
+
+func floatPtrKey(p *float64) string {
+	if p == nil {
+		return "-"
+	}
+	return strconv.FormatFloat(*p, 'f', 6, 64)
+}
+
+func strPtrKey(p *string) string {
+	if p == nil {
+		return "-"
+	}
+	return *p
+}
+
+func searchPayloadKey(prefix string, p SearchPayload) string {
+	return searchPayloadKeyWithDates(prefix, p, datePart(p.StartDate), datePart(p.EndDate))
+}
+
+func searchPayloadKeyWithDates(prefix string, p SearchPayload, startDate, endDate string) string {
+	return prefix + "|" +
+		strconv.Itoa(p.ForeasID) + "|" +
+		strconv.Itoa(p.SpecialityID) + "|" +
+		intPtrKey(p.PrefectureID) + "|" +
+		intPtrKey(p.HUnit) + "|" +
+		intPtrKey(p.CDoorID) + "|" +
+		strPtrKey(p.IAmka) + "|" +
+		strconv.Itoa(p.IsCovid) + "|" +
+		strconv.Itoa(p.IsOnlyFd) + "|" +
+		strconv.Itoa(p.IsMachine) + "|" +
+		strconv.Itoa(p.IsMentalHealth) + "|" +
+		strconv.Itoa(p.RvTypeID) + "|" +
+		startDate + "|" +
+		endDate
+}
+
+func searchDoctorsKey(path string, p SearchDoctorsPayload) string {
+	return "docs:" + path + "|" +
+		strconv.Itoa(p.ForeasID) + "|" +
+		strconv.Itoa(p.SpecialityID) + "|" +
+		intPtrKey(p.PrefectureID) + "|" +
+		floatPtrKey(p.Latitude) + "|" +
+		floatPtrKey(p.Longitude) + "|" +
+		floatPtrKey(p.Distance) + "|" +
+		strconv.Itoa(p.IsCovid) + "|" +
+		strconv.Itoa(p.IsOnlyFd) + "|" +
+		strconv.Itoa(p.IsMachine) + "|" +
+		strconv.Itoa(p.IsMentalHealth) + "|" +
+		strconv.Itoa(p.RvTypeID) + "|" +
+		p.FirstName + "|" + p.LastName + "|" +
+		datePart(p.StartDate) + "|" +
+		datePart(p.EndDate)
+}
+
+// SearchHUnits queries the /rv/searchhunits endpoint to find hospitals or PFYs.
+// Results are cached for 15 minutes and concurrent identical requests coalesce.
+func (c *Client) SearchHUnits(ctx context.Context, payload SearchPayload) ([]HUnit, error) {
+	key := searchPayloadKey("hunits", payload)
+	if v, ok := c.cache.Get(key); ok {
+		observeCacheHit("searchhunits")
+		return cloneHUnits(v.([]HUnit)), nil
+	}
+	observeCacheMiss("searchhunits")
+	v, err := c.ctxSF.Do(ctx, key, func(runCtx context.Context) (any, error) {
+		url := fmt.Sprintf("%s/p-appointment/api/v1/rv/searchhunits", c.BaseURL)
+		var units []HUnit
+		if err := c.doJSON(runCtx, http.MethodPost, url, payload, &units); err != nil {
+			return nil, err
+		}
+		// The Ministry API doesn't return the ForeasID in the response items,
+		// so we inject it here to preserve the context of where this unit came from.
+		for i := range units {
+			units[i].ForeasID = payload.ForeasID
+		}
+		c.cache.Set(key, units, catalogCacheTTL)
+		return units, nil
+	})
+	if err != nil {
 		return nil, err
 	}
+	return cloneHUnits(v.([]HUnit)), nil
+}
 
-	// The Ministry API doesn't return the ForeasID in the response items,
-	// so we inject it here to preserve the context of where this unit came from.
-	for i := range units {
-		units[i].ForeasID = payload.ForeasID
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
 	}
-	return units, nil
+	v := *p
+	return &v
+}
+
+func cloneFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneAny(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		m := make(map[string]any, len(x))
+		for k, val := range x {
+			m[k] = cloneAny(val)
+		}
+		return m
+	case []any:
+		s := make([]any, len(x))
+		for i, val := range x {
+			s[i] = cloneAny(val)
+		}
+		return s
+	default:
+		return v
+	}
+}
+
+func cloneHUnits(in []HUnit) []HUnit {
+	if in == nil {
+		return nil
+	}
+	out := make([]HUnit, len(in))
+	for i, u := range in {
+		u.HUnit = cloneIntPtr(u.HUnit)
+		u.HUnitType = cloneIntPtr(u.HUnitType)
+		u.Region = cloneIntPtr(u.Region)
+		u.Prefecture = cloneIntPtr(u.Prefecture)
+		u.IsActive = cloneIntPtr(u.IsActive)
+		if u.HUnitID != nil {
+			u.HUnitID = append(json.RawMessage(nil), u.HUnitID...)
+		}
+		if u.Clinics != nil {
+			clinics := make([]any, len(u.Clinics))
+			for j, c := range u.Clinics {
+				clinics[j] = cloneAny(c)
+			}
+			u.Clinics = clinics
+		}
+		out[i] = u
+	}
+	return out
+}
+
+func cloneDoctors(in []Doctor) []Doctor {
+	if in == nil {
+		return nil
+	}
+	out := make([]Doctor, len(in))
+	for i, d := range in {
+		d.SpecialtyID = cloneIntPtr(d.SpecialtyID)
+		d.Phone = cloneStringPtr(d.Phone)
+		d.Distance = cloneFloat64Ptr(d.Distance)
+		out[i] = d
+	}
+	return out
 }
 
 // FirstAvailableSlot queries the /rv/firstavailableslot endpoint to find the earliest appointment date.
+// Concurrent identical probes coalesce via singleflight without caching (the watchdog
+// relies on fresh checks; aggregator owns its TTL caches).
 func (c *Client) FirstAvailableSlot(ctx context.Context, payload SearchPayload) (string, error) {
-	url := fmt.Sprintf("%s/p-appointment/api/v1/rv/firstavailableslot", c.BaseURL)
-	var dateStr string
-	if err := c.doJSON(ctx, http.MethodPost, url, payload, &dateStr); err != nil {
+	// Key on exact StartDate/EndDate so concurrent probes for distinct sub-day windows never coalesce.
+	key := searchPayloadKeyWithDates("firstslot", payload, payload.StartDate, payload.EndDate)
+	v, err := c.ctxSF.Do(ctx, key, func(runCtx context.Context) (any, error) {
+		url := fmt.Sprintf("%s/p-appointment/api/v1/rv/firstavailableslot", c.BaseURL)
+		var dateStr string
+		if err := c.doJSON(runCtx, http.MethodPost, url, payload, &dateStr); err != nil {
+			return nil, err
+		}
+		return dateStr, nil
+	})
+	if err != nil {
 		return "", err
 	}
-	return dateStr, nil
+	return v.(string), nil
 }
 
 // GetSpecialties retrieves all medical specialties metadata. Cached for 24h.
@@ -623,24 +786,51 @@ func (c *Client) SearchDoctorsFD(ctx context.Context, payload SearchDoctorsPaylo
 }
 
 func (c *Client) searchDoctorsPath(ctx context.Context, path string, payload SearchDoctorsPayload) ([]Doctor, error) {
-	url := c.BaseURL + path
-	var doctors []Doctor
-	if err := c.doJSON(ctx, http.MethodPost, url, payload, &doctors); err != nil {
+	cacheable := path == "/p-appointment/api/v1/rv/searchdoctors"
+	key := searchDoctorsKey(path, payload)
+	if cacheable {
+		if v, ok := c.cache.Get(key); ok {
+			observeCacheHit("searchdoctors")
+			return cloneDoctors(v.([]Doctor)), nil
+		}
+		observeCacheMiss("searchdoctors")
+	}
+	fetch := func(runCtx context.Context) (any, error) {
+		url := c.BaseURL + path
+		var doctors []Doctor
+		if err := c.doJSON(runCtx, http.MethodPost, url, payload, &doctors); err != nil {
+			return nil, err
+		}
+		// Filter placeholder responseCode:2 entries (empty/null-filled objects).
+		out := doctors[:0]
+		for _, d := range doctors {
+			if d.ResponseCode == 2 {
+				continue
+			}
+			if d.FirstName == "" && d.LastName == "" && d.Amka == "" {
+				continue
+			}
+			d.ForeasID = payload.ForeasID
+			out = append(out, d)
+		}
+		if cacheable {
+			c.cache.Set(key, out, catalogCacheTTL)
+		}
+		return out, nil
+	}
+	var (
+		v   any
+		err error
+	)
+	if cacheable {
+		v, err = c.ctxSF.Do(ctx, key, fetch)
+	} else {
+		v, err = fetch(ctx)
+	}
+	if err != nil {
 		return nil, err
 	}
-	// Filter placeholder responseCode:2 entries (empty/null-filled objects).
-	out := doctors[:0]
-	for _, d := range doctors {
-		if d.ResponseCode == 2 {
-			continue
-		}
-		if d.FirstName == "" && d.LastName == "" && d.Amka == "" {
-			continue
-		}
-		d.ForeasID = payload.ForeasID
-		out = append(out, d)
-	}
-	return out, nil
+	return cloneDoctors(v.([]Doctor)), nil
 }
 
 // SearchHunitsFD queries /rv/searchhunitsfd for FD-mode hospitals.

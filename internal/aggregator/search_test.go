@@ -436,6 +436,23 @@ func TestAggregator_GetGranularSlots(t *testing.T) {
 	}
 }
 
+func TestGetGranularSlots_PreservesCalendarDateForOffsetRFC3339(t *testing.T) {
+	var initPayload ministry.SlotsInitPayload
+	mockClient := &MockMinistryClient{
+		GetSlotsInitFunc: func(_ context.Context, p ministry.SlotsInitPayload) ([]ministry.SlotGroup, error) {
+			initPayload = p
+			return nil, nil
+		},
+	}
+	agg := New(mockClient)
+	if _, err := agg.GetGranularSlots(context.Background(), 21, 1, nil, 6, "2026-03-23T00:00:00+02:00", GranularSlotsOptions{}); err != nil {
+		t.Fatalf("GetGranularSlots failed: %v", err)
+	}
+	if initPayload.StartDate != "2026-03-23T00:00:00.000Z" || initPayload.EndDate != "2026-03-23T23:59:59.000Z" {
+		t.Fatalf("init range = %s .. %s, want 2026-03-23 day", initPayload.StartDate, initPayload.EndDate)
+	}
+}
+
 func TestAggregator_GetGranularSlots_WithComments(t *testing.T) {
 	mockClient := &MockMinistryClient{
 		GetSlotsInitFunc: func(ctx context.Context, payload ministry.SlotsInitPayload) ([]ministry.SlotGroup, error) {

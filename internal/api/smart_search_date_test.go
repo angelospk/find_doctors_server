@@ -75,6 +75,25 @@ func TestHandleSmartSearch_DateWindow(t *testing.T) {
 	}
 }
 
+func TestHandleSmartSearch_DateWindowPreservesOffsetCalendarDate(t *testing.T) {
+	stub := &stubSlotClient{}
+	server := NewServer(aggregator.New(stub))
+
+	req, _ := http.NewRequest("GET", "/api/search?specialtyId=24&fromDate=2026-07-10T00:00:00%2B02:00&toDate=2026-07-20T00:00:00%2B02:00", nil)
+	rr := httptest.NewRecorder()
+	server.HandleSmartSearch(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if got, want := stub.lastPayload().StartDate, "2026-07-10T00:00:00.000Z"; got != want {
+		t.Errorf("StartDate = %q, want %q", got, want)
+	}
+	if got, want := stub.lastPayload().EndDate, "2026-07-21T00:00:00.000Z"; got != want {
+		t.Errorf("EndDate = %q, want %q", got, want)
+	}
+}
+
 func TestHandleSmartSearch_NoDateWindowKeepsDefaults(t *testing.T) {
 	stub := &stubSlotClient{}
 	server := NewServer(aggregator.New(stub))

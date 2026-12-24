@@ -56,12 +56,20 @@ type Aggregator struct {
 	// Default fallback when dynamic discovery is unavailable.
 	defaultForeasIDs []int
 
-	docDates  doctorDateCache
-	unitDates doctorDateCache // first free date per unit and window
+	docDates   doctorDateCache
+	unitDates  doctorDateCache // first free date per unit and window
+	slotsWeeks slotsWeekCache  // shared weekly slot cache (3 min TTL)
+
+	// probeTimeout bounds each individual FirstAvailableSlot probe in FastScanner.
+	probeTimeout time.Duration
 
 	// coordFixes supplies hand-checked unit coordinates; nil when unset.
 	coordFixes func() map[int]CoordFix
 }
+
+// defaultProbeTimeout caps one stalled unit probe so it cannot hold SmartSearch
+// until the HTTP server's 30s timeout.
+const defaultProbeTimeout = 5 * time.Second
 
 // New creates a new Aggregator instance using a discard logger by default.
 func New(client MinistryClient) *Aggregator {
@@ -69,7 +77,15 @@ func New(client MinistryClient) *Aggregator {
 		client:           client,
 		logger:           slog.New(slog.NewTextHandler(discardWriter{}, nil)),
 		defaultForeasIDs: []int{1, 18},
+		probeTimeout:     defaultProbeTimeout,
 	}
+}
+
+// WithProbeTimeout sets the per-unit FirstAvailableSlot timeout used by FastScanner.
+// A non-positive value disables the per-probe timeout.
+func (a *Aggregator) WithProbeTimeout(d time.Duration) *Aggregator {
+	a.probeTimeout = d
+	return a
 }
 
 // WithLogger attaches a structured logger and returns the aggregator for chaining.
@@ -246,18 +262,36 @@ func (a *Aggregator) FastScanner(ctx context.Context, units []ministry.HUnit, pa
 		go func(unit ministry.HUnit) {
 			defer wg.Done()
 
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
 
 			p := payload
 			p.HUnit = unit.HUnit
 			p.ForeasID = unit.ForeasID
 
-			pref := "-" // no prefecture filter is its own scope, not prefecture 0
-			if payload.PrefectureID != nil {
+			// Canonicalize prefecture when the unit carries its own id and the request
+			// either omitted the filter (nationwide widening) or matched it, so widening
+			// from prefecture -> nationwide hits the unitDates cache without risking
+			// cross-prefecture poisoning if a caller ever passes a mismatched filter.
+			pref := "-"
+			if unit.Prefecture != nil && (payload.PrefectureID == nil || *payload.PrefectureID == *unit.Prefecture) {
+				pref = strconv.Itoa(*unit.Prefecture)
+			} else if payload.PrefectureID != nil {
 				pref = strconv.Itoa(*payload.PrefectureID)
 			}
-			key := strconv.Itoa(*unit.HUnit) + "|" + strconv.Itoa(unit.ForeasID) + "|" + strconv.Itoa(payload.SpecialityID) + "|" + pref + "|" + payload.StartDate + "|" + payload.EndDate
+			cdoor := "-"
+			if payload.CDoorID != nil {
+				cdoor = strconv.Itoa(*payload.CDoorID)
+			}
+			key := strconv.Itoa(*unit.HUnit) + "|" + strconv.Itoa(unit.ForeasID) + "|" +
+				strconv.Itoa(payload.SpecialityID) + "|" + pref + "|" + cdoor + "|" +
+				strconv.Itoa(payload.IsCovid) + "|" + strconv.Itoa(payload.IsOnlyFd) + "|" +
+				strconv.Itoa(payload.IsMachine) + "|" + strconv.Itoa(payload.IsMentalHealth) + "|" +
+				strconv.Itoa(payload.RvTypeID) + "|" + payload.StartDate + "|" + payload.EndDate
 			if cached, ok := a.unitDates.get(key, time.Now()); ok {
 				mu.Lock()
 				results = append(results, ScannedUnit{HUnit: unit, FirstDate: cached, ScanOK: true})
@@ -265,7 +299,18 @@ func (a *Aggregator) FastScanner(ctx context.Context, units []ministry.HUnit, pa
 				return
 			}
 
-			dateStr, err := a.client.FirstAvailableSlot(ctx, p)
+			probeCtx := ctx
+			var cancel context.CancelFunc
+			if a.probeTimeout > 0 {
+				probeCtx, cancel = context.WithTimeout(ctx, a.probeTimeout)
+			}
+			dateStr, err := a.client.FirstAvailableSlot(probeCtx, p)
+			if cancel != nil {
+				cancel()
+			}
+			if ctx.Err() != nil {
+				return
+			}
 			scanOK := err == nil
 			var datePtr *string
 			if err == nil && len(dateStr) == 10 {
@@ -509,7 +554,7 @@ func (a *Aggregator) GetGranularSlots(ctx context.Context, hunitID, foreasID int
 		return nil, fmt.Errorf("invalid date format: %w", err)
 	}
 
-	startDay := parsedDate.Truncate(24 * time.Hour)
+	startDay := calendarStartDayUTC(parsedDate)
 	endDay := startDay.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
 
 	payload := ministry.SlotsInitPayload{
@@ -540,7 +585,8 @@ func (a *Aggregator) GetGranularSlots(ctx context.Context, hunitID, foreasID int
 	var wg sync.WaitGroup
 
 	for _, g := range groups {
-		if g.Day > 0 && g.Day != int(parsedDate.Weekday()) {
+		// Ministry day 0 is Sunday (not a wildcard), matching Go's Weekday.
+		if g.Day != int(parsedDate.Weekday()) {
 			continue
 		}
 		if g.GroupColor == "" || g.GroupColor == "disabled" {
@@ -620,7 +666,7 @@ func (a *Aggregator) GetDoctorSlots(ctx context.Context, amka string, foreasID i
 		return nil, fmt.Errorf("invalid date format: %w", err)
 	}
 
-	startDay := parsedDate.Truncate(24 * time.Hour)
+	startDay := calendarStartDayUTC(parsedDate)
 	endDay := startDay.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
 
 	groups, err := a.client.GetSlotsInit(ctx, ministry.SlotsInitPayload{
@@ -649,7 +695,7 @@ func (a *Aggregator) GetDoctorSlots(ctx context.Context, amka string, foreasID i
 	var wg sync.WaitGroup
 
 	for _, g := range groups {
-		if g.Day > 0 && g.Day != int(parsedDate.Weekday()) {
+		if g.Day != int(parsedDate.Weekday()) {
 			continue
 		}
 		if g.GroupColor == "" || g.GroupColor == "disabled" {
