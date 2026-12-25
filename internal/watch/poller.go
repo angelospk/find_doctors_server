@@ -151,8 +151,8 @@ func (p *Poller) checkOne(ctx context.Context, w Watch) {
 		w.LastCheckedAt = time.Now()
 		if improvement && notified {
 			w.LastNotifiedDate = &date
-		} else if improvement && *known > date {
-			w.LastNotifiedDate = known // keep the retry; never advance onto the failed date
+		} else if improvement && *known > *cur.LastNotifiedDate {
+			w.LastNotifiedDate = known // keep the retry; never lower or advance onto the failed date
 		}
 		return true
 	})
