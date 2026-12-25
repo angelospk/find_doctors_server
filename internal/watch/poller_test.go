@@ -174,6 +174,39 @@ func TestPoller_RetriesPassedToldDateNotificationAfterFailure(t *testing.T) {
 	}
 }
 
+func TestPoller_RetriesAfterTwoPassedToldDateFailures(t *testing.T) {
+	base := Now
+	defer func() { Now = base }()
+	Now = func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) }
+
+	ch := &mockChecker{fn: func(int) (string, error) { return "2026-09-15", nil }}
+	notif := &recordNotifier{failNext: true}
+	p, s := newPollerWith(t, ch, notif)
+	w := seededWatch(t, s, "2026-09-01")
+	_, _ = s.Apply(context.Background(), w.ID, func(w *Watch) bool {
+		latest := "2026-10-01"
+		w.CurrentDate = &latest
+		return true
+	})
+
+	_ = p.RunOnce(context.Background()) // notify fails once
+	notif.failNext = true
+	_ = p.RunOnce(context.Background()) // notify fails twice
+	got, _ := s.Get(context.Background(), w.ID)
+	if got.LastNotifiedDate == nil || *got.LastNotifiedDate != "2026-10-01" {
+		t.Fatalf("failed notify must keep the retry guard at 2026-10-01, got %v", got.LastNotifiedDate)
+	}
+
+	_ = p.RunOnce(context.Background()) // succeeds on the third attempt
+	if len(notif.calls) != 3 {
+		t.Fatalf("expected three notify attempts, got %v", notif.calls)
+	}
+	got, _ = s.Get(context.Background(), w.ID)
+	if got.LastNotifiedDate == nil || *got.LastNotifiedDate != "2026-09-15" {
+		t.Errorf("expected LastNotifiedDate advanced after retry, got %v", got.LastNotifiedDate)
+	}
+}
+
 func TestPoller_LaterThanCurrentDoesNotNotifyWhenToldDatePassed(t *testing.T) {
 	base := Now
 	defer func() { Now = base }()
