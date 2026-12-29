@@ -22,7 +22,7 @@ func TestHandlerServesTheAppAtRoot(t *testing.T) {
 		t.Error("the page does not declare itself Greek")
 	}
 	// The page is useless if it cannot reach the endpoints it is built on.
-	for _, path := range []string{"/api/specialties", "/api/prefectures", "/api/search"} {
+	for _, path := range []string{"/api/session", "/api/specialties", "/api/prefectures", "/api/search"} {
 		if !strings.Contains(body, path) {
 			t.Errorf("the page never calls %s", path)
 		}

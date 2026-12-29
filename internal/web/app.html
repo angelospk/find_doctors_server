@@ -232,7 +232,16 @@
   }
 
   // Discovery lists. Both are cheap and cached upstream for a day.
+  api('/api/session').then(function (session) {
+    if (!session || !session.hasSession) {
+      say('Δεν υπάρχει σύνδεση με το σύστημα του υπουργείου. Άνοιξε πρώτα το bridge ή περίμενε να συνδεθεί ο server και μετά δοκίμασε ξανά.', 'bad');
+    }
+  }).catch(function () {
+    // Discovery below gives the detailed fallback if this older server has no
+    // session endpoint.
+  });
   Promise.all([api('/api/specialties'), api('/api/prefectures')]).then(function (out) {
+    say('');
     var specialties = out[0] || [];
     specialties.sort(function (a, b) { return a.name.localeCompare(b.name, 'el'); });
     fill(els.specialty, specialties, function (s) { return s.speciality; },
