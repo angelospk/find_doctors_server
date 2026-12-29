@@ -23,9 +23,12 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 
 	// Second background call must wait even though total capacity has 2 free slots.
 	order := make(chan string, 2)
+	var wg sync.WaitGroup
 	bg2Acquired := make(chan struct{})
 	bg2Recorded := make(chan struct{})
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if err := sem.acquire(ctx, PriorityBackground); err != nil {
 			return
 		}
@@ -51,7 +54,6 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 
 	// Queue one interactive and verify it goes before queued background when a slot frees.
 	hiRecorded := make(chan struct{})
-	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -85,6 +87,8 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 	select {
 	case <-hiRecorded:
 	case <-bg2Recorded:
+	case <-time.After(time.Second):
+		t.Fatal("queued waiter was not granted when a slot freed")
 	}
 
 	sem.release(PriorityInteractive)
@@ -92,6 +96,7 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 	select {
 	case <-bg2Recorded:
 	case <-time.After(500 * time.Millisecond):
+		t.Fatal("background waiter was not granted after slots freed")
 	}
 	wg.Wait()
 	close(order)
