@@ -63,7 +63,21 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 		sem.release(PriorityInteractive)
 	}()
 
-	time.Sleep(20 * time.Millisecond)
+	// Wait until both waiters are queued before freeing a slot so the grant
+	// order does not depend on goroutine scheduling.
+	deadline := time.Now().Add(time.Second)
+	for {
+		sem.mu.Lock()
+		queued := len(sem.hiQ) == 1 && len(sem.loQ) == 1
+		sem.mu.Unlock()
+		if queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("interactive and background waiters were not queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	sem.release(PriorityBackground)
 
 	// Only one slot was freed, so exactly one waiter can be granted. Wait for
