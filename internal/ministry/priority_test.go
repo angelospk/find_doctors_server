@@ -22,12 +22,19 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 	}
 
 	// Second background call must wait even though total capacity has 2 free slots.
+	order := make(chan string, 2)
+	var wg sync.WaitGroup
 	bg2Acquired := make(chan struct{})
+	bg2Recorded := make(chan struct{})
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if err := sem.acquire(ctx, PriorityBackground); err != nil {
 			return
 		}
 		close(bg2Acquired)
+		order <- "bg"
+		close(bg2Recorded)
 		sem.release(PriorityBackground)
 	}()
 
@@ -46,8 +53,7 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 	}
 
 	// Queue one interactive and verify it goes before queued background when a slot frees.
-	order := make(chan string, 2)
-	var wg sync.WaitGroup
+	hiRecorded := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -55,23 +61,43 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 			return
 		}
 		order <- "hi"
+		close(hiRecorded)
 		sem.release(PriorityInteractive)
 	}()
 
-	time.Sleep(20 * time.Millisecond)
-	sem.release(PriorityBackground)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		select {
-		case <-bg2Acquired:
-			order <- "bg"
-		case <-time.After(500 * time.Millisecond):
+	// Wait until both waiters are queued before freeing a slot so the grant
+	// order does not depend on goroutine scheduling.
+	deadline := time.Now().Add(time.Second)
+	for {
+		sem.mu.Lock()
+		queued := len(sem.hiQ) == 1 && len(sem.loQ) == 1
+		sem.mu.Unlock()
+		if queued {
+			break
 		}
-	}()
+		if time.Now().After(deadline) {
+			t.Fatal("interactive and background waiters were not queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	sem.release(PriorityBackground)
+
+	// Only one slot was freed, so exactly one waiter can be granted. Wait for
+	// that grant to be recorded before freeing more slots.
+	select {
+	case <-hiRecorded:
+	case <-bg2Recorded:
+	case <-time.After(time.Second):
+		t.Fatal("queued waiter was not granted when a slot freed")
+	}
 
 	sem.release(PriorityInteractive)
 	sem.release(PriorityInteractive)
+	select {
+	case <-bg2Recorded:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("background waiter was not granted after slots freed")
+	}
 	wg.Wait()
 	close(order)
 
