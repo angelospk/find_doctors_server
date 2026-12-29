@@ -47,6 +47,7 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 
 	// Queue one interactive and verify it goes before queued background when a slot frees.
 	order := make(chan string, 2)
+	hiRecorded := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -55,11 +56,16 @@ func TestPrioritySemaphore_InteractivePreemptsAndBgCapped(t *testing.T) {
 			return
 		}
 		order <- "hi"
+		close(hiRecorded)
 		sem.release(PriorityInteractive)
 	}()
 
 	time.Sleep(20 * time.Millisecond)
 	sem.release(PriorityBackground)
+	// Wait until the granted interactive waiter has recorded its grant before
+	// freeing more slots, otherwise the background waiter may be scheduled and
+	// record first even though interactive was granted first.
+	<-hiRecorded
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
