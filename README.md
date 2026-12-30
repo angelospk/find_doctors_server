@@ -1,5 +1,7 @@
 # FindDoctors Aggregator Server (Go)
 
+<a href="https://deepwiki.com/angelospk/find_doctors_server"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"></a>
+
 A backend aggregator for the Greek health appointment system (`finddoctors.gov.gr`).
 
 ## Overview
